@@ -113,14 +113,16 @@ Reward programs pay for specific orders in specific places at specific moments. 
 
 ### Kalshi Liquidity Incentive Program
 
-Mechanics, as currently published (confidence: high on structure, moderate on exact parameters, which vary by market and get updated):
+Mechanics from the Kalshi help page dated November 4, 2026 (confidence: high; parameters vary by market):
 
-- **Snapshots.** Kalshi samples the order book many times per Time Period. Your score is accumulated over snapshots.
-- **Target Size on both sides.** Each market sets a Target Size, currently more than 100 and fewer than 20,000 contracts. A snapshot counts only if resting depth meets the Target Size on **both** sides. One-sided depth earns nothing for that snapshot.
-- **Excluded snapshots reduce payout.** Reward = your share of Time Period score × Time Period reward × (non-excluded snapshots ÷ total snapshots), rounded down to the cent. Example from the rules: a $100 period with 10,000 snapshots, 8,000 qualifying, a 20% score share pays 20% × $100 × 0.8 = $16.
-- **Reference Price is not the best price.** Walking down from the best bid, the Reference Price is the first level at which cumulative resting size reaches one fifth of the Target Size. A lone 5-contract order at the top of book does not set the reference.
-- **Discount Factor.** Orders priced below the Reference Price are discounted by a per-market factor up to 1.00. At 1.00 there is no distance penalty; lower factors penalize distance steeply. Depth far from the reference can round to nothing.
-- **Both sides required.** The two-sided requirement means you can be the whole book on YES and earn zero if NO is empty.
+- **Program end: January 1, 2027.** Kalshi can end or change it earlier. Any strategy that needs these rewards has a known expiry.
+- **Snapshots once per second** at a random moment within each second. Your score accumulates over snapshots in a Time Period of up to 31 days; periods may overlap.
+- **Target Size on both sides.** Each period sets a Target Size between 100 and 20,000 contracts. A snapshot counts only if resting depth meets the Target Size on **both** the yes and the no side. One-sided depth earns nothing for that snapshot.
+- **Excluded snapshots reduce payout.** Reward = your share of Time Period score × Time Period reward × (non-excluded snapshots ÷ total snapshots), rounded down to the cent. Kalshi's example: a $100 period with 10,000 snapshots, 8,000 qualifying, a 20% score share pays 20% × $100 × 0.8 = $16.
+- **Reference Price is not the best price.** Walking down from the best bid, it is the first level at which cumulative resting size reaches one fifth of the Target Size, recomputed every snapshot. A small order alone at the top does not set it.
+- **Distance penalty.** Orders at or better than the Reference Price get full credit. Orders below it get Discount Factor raised to the number of ticks away. Only orders that help reach the Target Size on their side are scored at all.
+- **Share, not size.** Raw score = size × distance multiplier, then divided by the total raw score on that side. Both sides count separately, so one snapshot is worth at most 2.0 across all participants.
+- **Daily rewards $1 to $1,000 per market.** Minimum payout $1.00 per market program per day; sub-dollar programs do not combine.
 
 Practical consequences:
 
@@ -130,13 +132,14 @@ Practical consequences:
 
 ### Polymarket Liquidity Rewards
 
-Mechanics, as currently published (confidence: high on structure, moderate on constants):
+Mechanics from docs.polymarket.com/programs/liquidity-rewards (confidence: high):
 
-- **Per-market configuration.** Each incentivized market sets a max spread, a minimum order size, and a daily reward allocation.
-- **Quadratic scoring against the size-cutoff-adjusted midpoint.** Orders are sampled roughly every minute. Score falls off with the square of distance from the adjusted midpoint, so a quote at half the max spread scores about a quarter of a quote at the midpoint.
-- **Two-sided boost.** The score uses Q_min = max(min(Q_yes, Q_no), max(Q_yes / c, Q_no / c)). With the midpoint between 0.10 and 0.90, single-sided liquidity scores at one third of the two-sided rate. Outside that band, liquidity must be two-sided to score at all.
-- **Payout daily at midnight UTC.** Minimum payout $1; smaller amounts are not paid.
-- **The size cutoff matters.** Orders below the minimum size earn nothing. Depth that sits beyond the max spread earns nothing.
+- **Per-market configuration.** Each incentivized market sets a max spread `v` (cents from midpoint), a minimum order size, and a daily reward allocation. Read the market's reward settings; a market can be in the list with no active allocation.
+- **Quadratic scoring against the size-cutoff-adjusted midpoint.** Order score `S(v, s) = ((v − s) / v)² × b`, where `s` is the order's distance from the adjusted midpoint and `b` an in-game multiplier. A quote halfway to the max spread scores a quarter of one at the midpoint; anything beyond `v` scores zero.
+- **Two-sided boost.** `Q_min = max(min(Q_yes, Q_no), max(Q_yes / c, Q_no / c))` with `c = 3.0` on all markets. Single-sided liquidity scores at one third while the midpoint is between 0.10 and 0.90; outside that band it must be two-sided to score at all.
+- **Sampled, normalized, paid daily.** Orders are sampled through the day, your share of each market's total Q is averaged, and rewards go to maker addresses at midnight UTC. Minimum payout $1.
+- **Minimum order age.** On most markets an order counts as soon as it rests. Sports markets with a scheduled start apply a delay after the game starts.
+- **The size cutoff matters.** Orders below the minimum size earn nothing and are excluded when computing the adjusted midpoint.
 
 ### Maker rebates and fees
 
@@ -144,20 +147,19 @@ These change the arithmetic even without a reward program.
 
 | Platform | Taker fee | Maker fee | Maker rebate |
 | --- | --- | --- | --- |
-| Kalshi | ≈ 0.07 × P × (1−P) per contract, higher multiplier on some categories, volume tiers apply | 25% of taker fee on fee-charging markets, charged only on execution | None |
-| Polymarket | Category rate × P × (1−P) per share. Crypto 0.07, sports 0.05 (raised from 0.03 July 2026), finance/politics 0.04, econ/culture/weather 0.05, geopolitics 0 | None | 25% of collected taker fees returned to makers daily (20% crypto, 15% sports) |
+| Kalshi | 0.07 × multiplier × P × (1−P) per contract, rounded up to the cent per order; the series endpoint exposes the multiplier (0 on some series, e.g. KXBTCY/KXETHY on 2026-12-16) | Only on series the fee schedule lists; charged on execution of a resting order | None |
+| Polymarket | C × feeRate × P × (1−P). Taker feeRate: BTC 5-minute and 15-minute up/down 0.05; all other crypto 0.01; sports, finance, tech, election politics 0.05; other politics, economics, culture, weather, mentions 0.01; geopolitics 0. Combos have their own rate | None | Taker fees fund the Maker Rebates Program, paid daily; fee-free trades earn no rebate |
 
-Confidence on the table: moderate. Rates were confirmed against third-party summaries of the July 2026 schedules, not the primary PDFs. Verify against the live fee page before relying on a number.
+Confidence on the table: high for Polymarket (read from the live docs page on 2026-12-16), moderate for Kalshi (help page read; the fee schedule PDF with the maker-fee series list was not retrieved). Verify before relying on a number.
 
 Worked example at P = 0.50, 100 contracts:
 
-| | Kalshi | Polymarket crypto |
-| --- | --- | --- |
-| Taker pays | $1.75 | $1.75 |
-| Maker pays | ≈ $0.44 | $0 |
-| Maker receives | $0 | share of $0.35 rebate pool |
+| | Kalshi (multiplier 1) | Kalshi (multiplier 0) | Polymarket crypto 0.01 | Polymarket sports 0.05 |
+| --- | --- | --- | --- | --- |
+| Taker pays | $1.75 | $0 | $0.25 | $1.25 |
+| Maker pays | $0 unless the series lists maker fees | $0 | $0 | $0 |
 
-A maker fee of 44 cents per 100 contracts at the midpoint is roughly half a tick. That comes straight out of your edge and must be in the fair value math.
+A taker fee of $1.75 per 100 contracts at the midpoint is almost two ticks. Crossing the spread to hedge or unwind costs that every time; it must be in the fair value math. Fee-free series are where a small maker's edge survives contact with the exchange.
 
 ---
 
@@ -323,12 +325,13 @@ Every item should be a yes before the bot goes live.
 
 ## Sources
 
-Direct documentation could not be fetched from this environment. Mechanics above were confirmed against search summaries of the following and should be re-verified against the live pages before use:
+Read directly on 2026-12-16 unless noted:
 
-- Kalshi Help Center, Liquidity Incentive Program: https://help.kalshi.com/en/articles/13823851-liquidity-incentive-program
-- Kalshi Liquidity Incentive Program rule filing, February 2026: https://www.cftc.gov/sites/default/files/filings/orgrules/26/02/rules02112639183.pdf
-- Kalshi Help Center, Fees: https://help.kalshi.com/en/articles/13823805-fees
-- Kalshi fee schedule PDF: https://kalshi.com/docs/kalshi-fee-schedule.pdf
+- Kalshi Help Center, Liquidity Incentive Program (page dated 2026-11-04): https://help.kalshi.com/en/articles/13823851-liquidity-incentive-program
+- Kalshi Help Center, Fees (page dated 2026-04-19): https://help.kalshi.com/en/articles/13823805-fees
+- Kalshi fee schedule PDF (not retrieved; link returned a web page): https://kalshi.com/docs/kalshi-fee-schedule.pdf
+- Kalshi Liquidity Incentive Program rule filing, February 2026 (not retrieved): https://www.cftc.gov/sites/default/files/filings/orgrules/26/02/rules02112639183.pdf
+- Polymarket Documentation, Fees: https://docs.polymarket.com/polymarket-learn/trading/fees
 - Polymarket Documentation, Liquidity Rewards: https://docs.polymarket.com/programs/liquidity-rewards
-- Polymarket Help Center, Liquidity Rewards: https://help.polymarket.com/en/articles/13364466-liquidity-rewards
-- Polymarket Help Center, Maker Rebates Program: https://help.polymarket.com/en/articles/13364471-maker-rebates-program
+- Polymarket Help Center, Maker Rebates Program (not retrieved): https://help.polymarket.com/en/articles/13364471-maker-rebates-program
+- Worked application to the BTC/ETH year-end markets: [crypto-yearend-findings-2026-12-16.md](crypto-yearend-findings-2026-12-16.md)
