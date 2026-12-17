@@ -78,6 +78,11 @@ class MarketRule:
                                                   {"move_pct": 1.5, "size": 200},
                                                   {"move_pct": 3.0, "size": 400}])
     reduce_boost_max: float = 1.0   # extra multiple on reducing-side sizes at/after the soft limit (1.0 = up to 2x)
+    # inner NO bids: extra rungs pegged to the market mid rather than our fair, to hedge a YES long.
+    # Each is {"above_mid": dollars, "size": n}: a NO bid at 1 - (market mid + above_mid), rounded up to a tick,
+    # never crossing the book and never selling YES more than inner_no_max_give below our fair.
+    inner_no: list = field(default_factory=list)
+    inner_no_max_give: float = 0.02
 
 
 @dataclass
@@ -182,6 +187,20 @@ def build_quote(p: Priced, rule: MarketRule, inventory: float, best_bid: float |
             as_ = min(as_, max(rule.min_size, room - used_add)); used_add += as_
         bids.append([b, max(rule.min_size, int(round(bs)))])
         asks.append([a, max(rule.min_size, int(round(as_)))])
+
+    # inner NO bids near the market mid (YES asks in this code's terms)
+    if rule.inner_no and not stale and best_bid is not None and best_ask is not None and inventory > -rule.soft_limit:
+        m = 0.5 * (best_bid + best_ask)
+        floor = math.ceil(round((fair - rule.inner_no_max_give) / t, 6) - 1e-9) * t
+        inner = []
+        for lv in rule.inner_no:
+            a = math.ceil(round((m + float(lv.get("above_mid", 0.0))) / t, 6) - 1e-9) * t
+            a = max(a, best_bid + t, floor)
+            if a < asks[0][0] - 1e-9:
+                inner.append([round(a, 3), int(lv.get("size", rule.size))])
+        if inner:
+            asks = sorted(inner + asks, key=lambda x: x[0])
+            reasons.append(f"inner NO bids near mid {[(round(1 - a, 3), n) for a, n in inner]}")
 
     # never cross the book: clip the whole ladder, keep levels strictly ordered
     if best_ask is not None and bids and bids[0][0] >= best_ask - 1e-12:

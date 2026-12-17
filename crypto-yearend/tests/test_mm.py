@@ -383,3 +383,27 @@ def test_own_cancel_is_not_read_as_a_fill(tmp_path):
     mm._remaining = {o2.order_id: 100.0}
     c._dry_orders[-1].remaining = 40.0          # a real partial fill still triggers
     assert mm.fills_since_cycle() == [o2.order_id]
+
+
+def test_inner_no_bids_sit_near_market_mid(priced):
+    p = priced["KXBTCY-27JAN0100-B47500"]
+    base = build_quote(p, _rule(), 0, None, None)
+    r = _rule(inner_no=[{"above_mid": 0.0, "size": 100}, {"above_mid": 0.002, "size": 200}])
+    # wide market around our fair, with its mid above our bid and below our ask
+    bb = round(base.fair - 0.004, 3); ba = round(base.fair + 0.004, 3)
+    q = build_quote(p, r, 81.64, bb, ba)
+    plain = build_quote(p, _rule(), 81.64, bb, ba)
+    import math
+    m_up = round(math.ceil(round((bb + ba) / 2 / 0.001, 6) - 1e-9) * 0.001, 3)
+    assert q.asks[0] == (m_up, 100) and q.asks[1] == (round(m_up + 0.002, 3), 200)
+    assert q.asks[2:] == plain.asks and q.bids == plain.bids              # regular ladder untouched
+    assert q.asks[0][0] > q.bids[0][0] and q.asks[0][0] > bb              # never crosses us or the book
+    # market well under fair: our YES bid takes the inside, so the inner NO bid joins the best NO bid
+    bb2 = round(base.fair - 0.03, 3); ba2 = round(bb2 + 0.002, 3)
+    q2 = build_quote(p, r, 0, bb2, ba2)
+    assert q2.asks[0][0] > q2.bids[0][0] and q2.asks[0][0] >= base.fair - 0.02 - 1e-9 or q2.asks[0][0] == ba2
+    # never sells YES more than inner_no_max_give under fair
+    q3 = build_quote(p, _rule(inner_no=[{"above_mid": 0.0, "size": 100}], inner_no_max_give=0.005), 0, bb, ba)
+    assert q3.asks[0][0] >= base.fair - 0.005 - 1e-9
+    # deep short: no inner NO bids
+    assert build_quote(p, r, -6000, bb, ba).asks[0][0] > m_up + 0.002
