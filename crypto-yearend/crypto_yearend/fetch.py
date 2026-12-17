@@ -10,13 +10,33 @@ import urllib.request
 UA = "crypto-yearend-pricer/0.1"
 
 
-def _get(url: str, timeout: int = 30):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-        if r.headers.get("Content-Encoding") == "gzip":
-            raw = gzip.decompress(raw)
-        return json.loads(raw)
+def _get(url: str, timeout: int = 30, retries: int = 5):
+    """GET JSON with exponential backoff on 429/5xx and transport errors.
+
+    Kalshi rate-limits bursts of unauthenticated requests (HTTP 429); a naive
+    fetcher dies there and a quoting loop built on it goes dark.
+    """
+    import time
+    import urllib.error
+    delay = 0.5
+    last = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                if r.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                return json.loads(raw)
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code not in (429, 500, 502, 503, 504):
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last = e
+        time.sleep(delay)
+        delay = min(8.0, delay * 2)
+    raise RuntimeError(f"GET {url} failed after {retries} attempts: {last}")
 
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"

@@ -92,3 +92,46 @@ strike or barrier.
 - Kalshi maker fees on the touch series are not exposed by the API. Pass
   `maker_fraction` in `fees.py` if the fee schedule lists them.
 - The Kalshi Liquidity Incentive Program ends January 1, 2027.
+
+## Market maker (`mm.py`, `kalshi_exec.py`)
+
+An always-quote engine for the core buckets. Default config quotes
+KXBTCY 35-40k, 40-45k, 45-50k, 50-55k, 55-60k (ETH: 1000-1250, 1250-1500,
+1500-1750). Dry-run by default: it prices, builds quotes, and logs the orders
+it would send without touching the exchange.
+
+```bash
+python -m crypto_yearend.mm --write-default-config mm_btc.json   # edit sizes/limits
+python -m crypto_yearend.mm --config mm_btc.json --cycles 3        # dry run, prints JSON lines
+python -m crypto_yearend.mm --config mm_btc.json --live            # real orders
+touch KILL                                                          # cancels everything, exits
+```
+
+Live mode reads the API key id and the path to the signing key from the
+environment variables named at the top of `kalshi_exec.py`. Keep both out of
+the config file and the repo.
+
+Rules, applied in this order every cycle (default 15 s):
+
+1. Core markets are always two-sided while data is healthy. Inventory
+   skews and resizes; it never withdraws a side.
+2. Half spread = fee + model uncertainty + min edge, clamped to
+   `[min_half, max_half]` and quantized to `half_step`. An unsure model
+   widens to `max_half`; it does not go dark.
+3. Inventory shifts the mid by up to `skew_max` at `soft_limit`. Past the
+   soft limit the adding side's size shrinks linearly to `min_size` at
+   `hard_limit`, never below. The reducing side keeps full size.
+4. Never cross: post-only, bid clipped below best ask, ask clipped above
+   best bid.
+5. Requote only when the target moves `requote_ticks` or the resting size
+   is under half the target. Fair is EMA-smoothed (`fair_ema`) so mark
+   jitter does not cost queue position.
+6. Data older than `soft_stale_s` widens to max; older than `hard_stale_s`
+   cancels everything. A failed position/order reconcile cancels everything.
+7. Every cancel is logged with its reason to `mm_log.jsonl`.
+
+Quote mapping on Kalshi: YES bid = buy YES at p; YES ask = buy NO at 1-p.
+Both sides are resting buys, which is also what the incentive program
+scores. Order field names follow the v2 API as of 2026-12-17 and were not
+exercised against a live account from this environment: do a dry run, then a
+one-contract live order, before trusting them.
