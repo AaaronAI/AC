@@ -23,6 +23,18 @@ The quoting rules, in the order they are applied each cycle:
 6. DATA HEALTH: surface or market data older than soft_stale_s -> widen to
    max_half; older than hard_stale_s -> cancel everything and log why.
 7. Every cancel carries a reason and is logged.
+8. LADDER: each side is a ladder of levels. Level k sits at
+   half + |delta_1pct| * move_pct_k from the (skewed) mid, so a sweep that is
+   triggered by a spot move of move_pct_k pays at least the markout that move
+   causes. Sizes grow with depth. Resting size on the adding side is capped so
+   inventory + resting never exceeds hard_limit (resting orders are exposure).
+   The reducing side's deep levels are enlarged up to 2x when inventory is
+   past the soft limit, so sweeps that flatten you are welcomed.
+9. SPOT TRIGGER: between cycles the Deribit index is polled every
+   fast_poll_s; a move beyond spot_trigger_pct from the last cycle's reference
+   runs a full cycle immediately. Resting orders are polled every fill_poll_s
+   and any decrease in remaining size (a fill) also runs a cycle at once, so
+   skew follows fills instead of the clock.
 
 Run: python -m crypto_yearend.mm --config mm_config.json [--live]
 """
@@ -61,6 +73,11 @@ class MarketRule:
     tick: float = 0.001
     half_step: float = 0.0025    # width is quantized to this grid so mark jitter does not move quotes
     fair_ema: float = 0.5        # weight on the new fair each cycle (1.0 = no smoothing)
+    # ladder: level k at mid +/- (half + |delta per 1% spot| * move_pct_k), size_k contracts
+    ladder: list = field(default_factory=lambda: [{"move_pct": 0.0, "size": 100},
+                                                  {"move_pct": 1.5, "size": 200},
+                                                  {"move_pct": 3.0, "size": 400}])
+    reduce_boost_max: float = 1.0   # extra multiple on reducing-side sizes at/after the soft limit (1.0 = up to 2x)
 
 
 @dataclass
@@ -69,6 +86,9 @@ class Config:
     series: str = "KXBTCY"
     expiries: list = field(default_factory=lambda: ["18DEC26", "25DEC26", "1JAN27", "29JAN27"])
     cycle_s: float = 15.0
+    fast_poll_s: float = 1.0       # Deribit index poll between cycles
+    fill_poll_s: float = 3.0       # resting-order poll between cycles (live only)
+    spot_trigger_pct: float = 0.5  # % move from the cycle reference that forces an immediate cycle
     soft_stale_s: float = 60.0
     hard_stale_s: float = 180.0
     kill_file: str = "KILL"
@@ -86,13 +106,15 @@ class Config:
 class Quote:
     ticker: str
     fair: float
-    bid: float | None
-    ask: float | None
+    bid: float | None            # top-of-ladder bid
+    ask: float | None            # top-of-ladder ask
     bid_size: int
     ask_size: int
     half: float
     skew: float
     reasons: list = field(default_factory=list)
+    bids: list = field(default_factory=list)   # [(price, size)] from best to deepest
+    asks: list = field(default_factory=list)
 
 
 def clamp(x, lo, hi):
@@ -100,7 +122,7 @@ def clamp(x, lo, hi):
 
 
 def build_quote(p: Priced, rule: MarketRule, inventory: float, best_bid: float | None, best_ask: float | None,
-                stale: bool = False, fair_prev: float | None = None) -> Quote:
+                stale: bool = False, fair_prev: float | None = None, spot: float | None = None) -> Quote:
     """Pure function: pricer output + rule + inventory + top of book -> target quote.
 
     `fair_prev` is the previous cycle's smoothed fair; the new fair is an EMA so a
@@ -123,63 +145,96 @@ def build_quote(p: Priced, rule: MarketRule, inventory: float, best_bid: float |
     skew = -x * rule.skew_max
     mid = fair + skew
 
-    # sizes: the side that adds to inventory shrinks past the soft limit
-    def adding_size(inv_abs):
-        if inv_abs <= rule.soft_limit:
-            return rule.size
+    # --- ladder ------------------------------------------------------------
+    d1 = abs(p.delta) * 0.01 * spot if spot else 0.0           # dollars of price per 1% spot move
+    levels = rule.ladder or [{"move_pct": 0.0, "size": rule.size}]
+    inv_abs = abs(inventory)
+    # adding-side scale: 1 at/below soft limit, down to min_size/size at hard limit
+    if inv_abs <= rule.soft_limit:
+        add_scale = 1.0
+    else:
         f = clamp((rule.hard_limit - inv_abs) / max(1.0, rule.hard_limit - rule.soft_limit), 0.0, 1.0)
-        return max(rule.min_size, int(round(rule.min_size + f * (rule.size - rule.min_size))))
-    bid_size, ask_size = rule.size, rule.size
-    if inventory > 0:
-        bid_size = adding_size(inventory)       # buying adds to a long
-        if inventory > rule.hard_limit:
-            reasons.append("long past hard limit: bid at min_size")
-    elif inventory < 0:
-        ask_size = adding_size(-inventory)      # selling (buying NO) adds to a short
-        if -inventory > rule.hard_limit:
-            reasons.append("short past hard limit: ask at min_size")
+        add_scale = f + (1 - f) * (rule.min_size / max(1, rule.size))
+        reasons.append(("long" if inventory > 0 else "short") + (" past hard limit: adding side at min_size" if inv_abs > rule.hard_limit else " past soft limit: adding side shrinking"))
+    red_scale = 1.0 + rule.reduce_boost_max * clamp(inv_abs / rule.soft_limit, 0.0, 1.0) if rule.soft_limit > 0 else 1.0
+    room = max(0.0, rule.hard_limit - inv_abs)                 # adding-side resting cap: inventory + resting <= hard
 
     t = rule.tick
-    bid = math.floor((mid - half) / t + 1e-9) * t
-    ask = math.ceil((mid + half) / t - 1e-9) * t
-    # never cross the book
-    if best_ask is not None and bid >= best_ask - 1e-12:
-        bid = best_ask - t
-        reasons.append("bid clipped below best ask")
-    if best_bid is not None and ask <= best_bid + 1e-12:
-        ask = best_bid + t
-        reasons.append("ask clipped above best bid")
-    bid = round(clamp(bid, t, 1 - 2 * t), 3)
-    ask = round(clamp(ask, 2 * t, 1 - t), 3)
-    if ask <= bid:
-        ask = round(bid + t, 3)
+    bids, asks = [], []
+    used_add = 0.0
+    for lv in levels:
+        off = half + d1 * float(lv.get("move_pct", 0.0))
+        sz = int(lv.get("size", rule.size))
+        b = math.floor((mid - off) / t + 1e-9) * t
+        a = math.ceil((mid + off) / t - 1e-9) * t
+        if inventory > 0:      # buying adds, selling reduces
+            bs, as_ = sz * add_scale, sz * red_scale
+        elif inventory < 0:
+            bs, as_ = sz * red_scale, sz * add_scale
+        else:
+            bs = as_ = sz
+        # cap the adding side so inventory + resting never exceeds the hard limit
+        if inventory > 0:
+            bs = min(bs, max(rule.min_size, room - used_add)); used_add += bs
+        elif inventory < 0:
+            as_ = min(as_, max(rule.min_size, room - used_add)); used_add += as_
+        bids.append([b, max(rule.min_size, int(round(bs)))])
+        asks.append([a, max(rule.min_size, int(round(as_)))])
+
+    # never cross the book: clip the whole ladder, keep levels strictly ordered
+    if best_ask is not None and bids and bids[0][0] >= best_ask - 1e-12:
+        shift = bids[0][0] - (best_ask - t); bids = [[round(b - shift, 3), n] for b, n in bids]
+        reasons.append("bid ladder clipped below best ask")
+    if best_bid is not None and asks and asks[0][0] <= best_bid + 1e-12:
+        shift = (best_bid + t) - asks[0][0]; asks = [[round(a + shift, 3), n] for a, n in asks]
+        reasons.append("ask ladder clipped above best bid")
+    bids = [[round(clamp(b, t, 1 - 2 * t), 3), n] for b, n in bids]
+    asks = [[round(clamp(a, 2 * t, 1 - t), 3), n] for a, n in asks]
+    if asks[0][0] <= bids[0][0]:
+        asks = [[round(a + (bids[0][0] + t - asks[0][0]), 3), n] for a, n in asks]
         reasons.append("ask forced one tick above bid")
-    return Quote(p.inst.ticker, fair, bid, ask, bid_size, ask_size, half, skew, reasons)
+    # de-duplicate levels that collapsed onto the same tick
+    def dedupe(ls, sign):
+        """Keep levels strictly ordered: a level that is not deeper than the previous one is pushed one tick further out."""
+        out = []
+        for px, n in ls:
+            if out and sign * (out[-1][0] - px) <= 1e-9:
+                px = round(out[-1][0] - sign * t, 3)
+            out.append([px, n])
+        return [(px, n) for px, n in out]
+    bids = dedupe(bids, +1)   # bids descend
+    asks = dedupe(asks, -1)   # asks ascend
+    return Quote(p.inst.ticker, fair, bids[0][0], asks[0][0], bids[0][1], asks[0][1], half, skew, reasons, bids, asks)
 
 
 def diff_orders(q: Quote, resting: list[RestingOrder], rule: MarketRule) -> tuple[list[tuple[RestingOrder, str]], list[tuple[str, float, int]]]:
-    """Decide cancels (order, reason) and places (side, price, count) for one market."""
+    """Match resting orders to ladder levels; cancel the unmatched, place the missing.
+
+    A resting order keeps a level if its price is within requote_ticks of the
+    level and its remaining size is at least half the level's size.
+    """
     cancels, places = [], []
-    bids = [o for o in resting if o.yes_bid is not None]
-    asks = [o for o in resting if o.yes_ask is not None]
-    tol = rule.requote_ticks * rule.tick - 1e-9
+    tol = rule.requote_ticks * rule.tick + 1e-9
 
-    def reconcile(orders, target_px, target_sz, side):
-        keep = None
-        for o in orders:
-            px = o.yes_bid if side == "yes" else o.yes_ask
-            if keep is None and target_px is not None and abs(px - target_px) < tol and o.remaining >= 0.5 * target_sz:
-                keep = o
+    def reconcile(orders, levels, side):
+        free = list(orders)
+        for px_t, sz_t in levels:
+            best = None
+            for o in free:
+                px = o.yes_bid if side == "yes" else o.yes_ask
+                if abs(px - px_t) <= tol and o.remaining >= 0.5 * sz_t and (best is None or abs(px - px_t) < abs((best.yes_bid if side == "yes" else best.yes_ask) - px_t)):
+                    best = o
+            if best is not None:
+                free.remove(best)
             else:
-                why = ("target moved" if target_px is not None else "no target") if o is not keep else ""
-                if o is not keep:
-                    cancels.append((o, f"{side} {why}: resting {px:.3f} x {o.remaining:.0f}, target {target_px} x {target_sz}"))
-        if keep is None and target_px is not None:
-            price = target_px if side == "yes" else round(1.0 - target_px, 3)
-            places.append((side, price, target_sz))
+                price = px_t if side == "yes" else round(1.0 - px_t, 3)
+                places.append((side, price, sz_t))
+        for o in free:
+            px = o.yes_bid if side == "yes" else o.yes_ask
+            cancels.append((o, f"{side} target moved: resting {px:.3f} x {o.remaining:.0f}, ladder {[(p, n) for p, n in levels]}"))
 
-    reconcile(bids, q.bid, q.bid_size, "yes")
-    reconcile(asks, q.ask, q.ask_size, "no")
+    reconcile([o for o in resting if o.yes_bid is not None], q.bids, "yes")
+    reconcile([o for o in resting if o.yes_ask is not None], q.asks, "no")
     return cancels, places
 
 
@@ -192,6 +247,8 @@ class MarketMaker:
         self.surf: Surface | None = None
         self.calls = None
         self.fair_prev: dict[str, float] = {}
+        self.spot_ref: float | None = None
+        self._remaining: dict[str, float] = {}
         self._log = open(cfg.log_path, "a")
 
     def log(self, kind: str, **kw):
@@ -242,6 +299,7 @@ class MarketMaker:
         if errors:
             self.log("warn", errors=errors, age=age)
 
+        self.spot_ref = self.surf.spot
         insts = [i for i in insts if i.ticker in self.rules]
         priced = price_all(self.surf, insts, self.calls)
         try:
@@ -255,7 +313,7 @@ class MarketMaker:
         for p in priced:
             rule = self.rules[p.inst.ticker]
             inv = positions.get(p.inst.ticker, 0.0)
-            q = build_quote(p, rule, inv, p.inst.bid, p.inst.ask, stale=stale, fair_prev=self.fair_prev.get(p.inst.ticker))
+            q = build_quote(p, rule, inv, p.inst.bid, p.inst.ask, stale=stale, fair_prev=self.fair_prev.get(p.inst.ticker), spot=self.surf.spot)
             self.fair_prev[p.inst.ticker] = q.fair
             resting = [o for o in resting_all if o.ticker == p.inst.ticker]
             cancels, places = diff_orders(q, resting, rule)
@@ -267,13 +325,50 @@ class MarketMaker:
                 self.log("place", ticker=p.inst.ticker, side=side, price=price, count=count, order=o.order_id)
             self.log("quote", ticker=q.ticker, fair=round(q.fair, 4), bid=q.bid, ask=q.ask, bid_size=q.bid_size,
                      ask_size=q.ask_size, half=round(q.half, 4), skew=round(q.skew, 4), inv=inv,
-                     mkt_bid=p.inst.bid, mkt_ask=p.inst.ask, reasons=q.reasons)
+                     mkt_bid=p.inst.bid, mkt_ask=p.inst.ask, bids=q.bids, asks=q.asks, reasons=q.reasons)
+        self._remaining = {o.order_id: o.remaining for o in self.client.resting_orders()}
         # anything resting on a ticker we no longer quote
         for o in resting_all:
             if o.ticker not in self.rules:
                 self.client.cancel(o.order_id, "ticker not in config")
                 self.log("cancel", ticker=o.ticker, order=o.order_id, reason="ticker not in config")
         return "ok"
+
+    # --- between cycles: spot trigger and fill detection ------------------------
+    def spot_now(self) -> float | None:
+        from .fetch import _get, DERIBIT
+        try:
+            return float(_get(f"{DERIBIT}/get_index_price?index_name={self.cfg.asset.lower()}_usd", retries=1)["result"]["index_price"])
+        except Exception:
+            return None
+
+    def fills_since_cycle(self) -> list[str]:
+        try:
+            now = {o.order_id: o.remaining for o in self.client.resting_orders()}
+        except Exception:
+            return []
+        filled = [oid for oid, rem in self._remaining.items() if now.get(oid, 0.0) < rem - 1e-9]
+        return filled
+
+    def wait_for_trigger(self, budget_s: float) -> str:
+        """Sleep up to budget_s, returning early on a spot move or a fill."""
+        t_end = time.time() + budget_s
+        next_fill = time.time() + self.cfg.fill_poll_s
+        while time.time() < t_end:
+            time.sleep(min(self.cfg.fast_poll_s, max(0.0, t_end - time.time())))
+            s = self.spot_now()
+            if s and self.spot_ref:
+                mv = abs(math.log(s / self.spot_ref)) * 100
+                if mv >= self.cfg.spot_trigger_pct:
+                    self.log("trigger", kind_="spot", move_pct=round(mv, 3), spot=s, ref=self.spot_ref)
+                    return "spot"
+            if not self.client.dry_run and time.time() >= next_fill:
+                next_fill = time.time() + self.cfg.fill_poll_s
+                f = self.fills_since_cycle()
+                if f:
+                    self.log("trigger", kind_="fill", orders=f)
+                    return "fill"
+        return "clock"
 
     def run(self, cycles: int | None = None):
         n = 0
@@ -287,7 +382,8 @@ class MarketMaker:
             if status == "killed":
                 break
             n += 1
-            time.sleep(max(0.0, self.cfg.cycle_s - (time.time() - t0)))
+            if cycles is None or n < cycles:
+                self.wait_for_trigger(max(0.0, self.cfg.cycle_s - (time.time() - t0)))
 
 
 def default_config(asset: str = "BTC") -> Config:

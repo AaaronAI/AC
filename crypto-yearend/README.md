@@ -135,3 +135,36 @@ Both sides are resting buys, which is also what the incentive program
 scores. Order field names follow the v2 API as of 2026-12-17 and were not
 exercised against a live account from this environment: do a dry run, then a
 one-contract live order, before trusting them.
+
+### Ladders and triggers
+
+Each side is a ladder, not a single quote. Level k rests at
+
+    mid ± (half + |delta per 1% spot| × move_pct_k)
+
+with the default ladder 100 @ 0%, 200 @ 1.5%, 400 @ 3.0%. The offset of a
+level is the markout a spot move of move_pct_k would cause on that bucket, so
+a sweep triggered by that move pays at least the move. Each bucket uses its
+own delta from the pricer, so flat tails get tight ladders and the ATM
+buckets get wide ones.
+
+- Inventory skew shifts the whole ladder. Past the soft limit the adding side
+  shrinks (to min_size at the hard limit) and the reducing side grows up to
+  2x (`reduce_boost_max`), so sweeps that flatten you are welcomed.
+- Resting orders are exposure: adding-side size is capped so that
+  inventory + resting never exceeds `hard_limit`.
+- Never cross: the whole ladder is clipped behind the opposite best, levels
+  stay strictly ordered, min_size is never withdrawn.
+- `diff_orders` matches resting orders to levels within `requote_ticks`
+  and at least half the level's size; only unmatched levels are replaced.
+- Spot trigger: the Deribit index is polled every `fast_poll_s` between
+  cycles; a move of `spot_trigger_pct` from the last cycle's reference runs
+  a cycle immediately instead of waiting out `cycle_s`.
+- Fill trigger (live only): resting orders are polled every `fill_poll_s`;
+  any drop in remaining size runs a cycle immediately so skew follows fills.
+
+### Going live
+
+See [docs/mm-bot-go-live.md](../docs/mm-bot-go-live.md) for the exact
+sequence: dry run, one-contract live test, then unattended run with the
+kill file.

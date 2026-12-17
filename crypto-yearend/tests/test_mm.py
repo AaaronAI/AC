@@ -23,14 +23,22 @@ SCREENSHOT = {"KXBTCY-27JAN0100-B42500": -47444, "KXBTCY-27JAN0100-B47500": 2329
 
 
 @pytest.fixture(scope="module")
-def priced():
-    surf = Surface.from_snapshot(SNAP, "BTC", AS_OF, ["18DEC26", "25DEC26", "1JAN27", "29JAN27"])
+def surf():
+    return Surface.from_snapshot(SNAP, "BTC", AS_OF, ["18DEC26", "25DEC26", "1JAN27", "29JAN27"])
+
+
+@pytest.fixture(scope="module")
+def priced(surf):
     insts = [i for i in load_snapshot_instruments(SNAP, "BTC") if i.ticker in CORE]
     calls = load_calls(json.load(open(f"{SNAP}/deribit_BTC_options.json")), "1JAN27")
     return {p.inst.ticker: p for p in price_all(surf, insts, calls)}
 
 
+SINGLE = [{"move_pct": 0.0, "size": 100}]
+
+
 def _rule(**kw):
+    kw.setdefault("ladder", SINGLE)      # legacy single-level tests; ladder tests pass their own
     return MarketRule(ticker="X", **kw)
 
 
@@ -58,8 +66,8 @@ def test_inventory_skews_and_resizes_but_never_withdraws(priced):
     short = build_quote(p, _rule(), -23290, None, None)
     assert long_.bid < flat.bid and long_.ask < flat.ask       # shade down when long
     assert short.bid > flat.bid and short.ask > flat.ask       # shade up when short
-    assert long_.bid_size == 20 and long_.ask_size == 100      # adding side shrinks to min_size, reducing side full
-    assert short.ask_size == 20 and short.bid_size == 100
+    assert long_.bid_size == 20 and long_.ask_size == 200      # adding side shrinks to min_size, reducing side boosted 2x
+    assert short.ask_size == 20 and short.bid_size == 200
     assert abs(long_.skew) == pytest.approx(_rule().skew_max)
 
 
@@ -132,3 +140,82 @@ def test_kill_file_cancels_everything(tmp_path):
     open(cfg.kill_file, "w").close()
     mm = MarketMaker(cfg, c)
     assert mm.cycle() == "killed" and c.resting_orders() == []
+
+
+# ---------------------------------------------------------------- ladder ------
+
+def test_ladder_levels_are_priced_off_the_buckets_own_delta(priced, surf):
+    p = priced["KXBTCY-27JAN0100-B47500"]
+    r = _rule(ladder=[{"move_pct": 0.0, "size": 100}, {"move_pct": 1.5, "size": 200}, {"move_pct": 3.0, "size": 400}])
+    q = build_quote(p, r, 0, None, None, spot=surf.spot)
+    assert len(q.bids) == 3 and len(q.asks) == 3
+    assert [n for _, n in q.bids] == [100, 200, 400] and [n for _, n in q.asks] == [100, 200, 400]
+    # strictly ordered, deeper levels further from mid
+    assert q.bids[0][0] > q.bids[1][0] > q.bids[2][0] and q.asks[0][0] < q.asks[1][0] < q.asks[2][0]
+    # level k is at least |delta per 1%| * move_pct_k beyond the top of book (within a tick)
+    d1 = abs(p.delta) * 0.01 * surf.spot
+    assert q.bids[0][0] - q.bids[1][0] >= 1.5 * d1 - r.tick - 1e-9
+    assert q.asks[2][0] - q.asks[0][0] >= 3.0 * d1 - r.tick - 1e-9
+    # top of ladder is the Quote's bid/ask
+    assert q.bid == q.bids[0][0] and q.ask == q.asks[0][0]
+
+
+def test_ladder_without_spot_still_has_distinct_levels(priced):
+    p = priced["KXBTCY-27JAN0100-B47500"]
+    r = _rule(ladder=[{"move_pct": 0.0, "size": 100}, {"move_pct": 1.5, "size": 200}])
+    q = build_quote(p, r, 0, None, None, spot=None)
+    assert q.bids[0][0] - q.bids[1][0] == pytest.approx(r.tick) and q.asks[1][0] - q.asks[0][0] == pytest.approx(r.tick)
+
+
+def test_resting_exposure_is_capped_at_the_hard_limit(priced, surf):
+    p = priced["KXBTCY-27JAN0100-B47500"]
+    r = _rule(soft_limit=5000, hard_limit=15000, ladder=[{"move_pct": 0.0, "size": 2000}, {"move_pct": 1.5, "size": 4000}, {"move_pct": 3.0, "size": 8000}])
+    inv = 12000
+    q = build_quote(p, r, inv, None, None, spot=surf.spot)
+    resting_add = sum(n for _, n in q.bids)                 # long: bids add
+    assert inv + resting_add <= r.hard_limit + len(q.bids) * r.min_size   # min_size floor per level is the only overshoot
+    # reducing side is boosted (up to 2x past the soft limit)
+    assert [n for _, n in q.asks] == [4000, 8000, 16000]
+    # short mirrors
+    q2 = build_quote(p, r, -inv, None, None, spot=surf.spot)
+    assert sum(n for _, n in q2.asks) <= r.hard_limit - inv + len(q2.asks) * r.min_size
+    assert [n for _, n in q2.bids] == [4000, 8000, 16000]
+
+
+def test_ladder_never_crosses_and_stays_ordered_after_clipping(priced, surf):
+    p = priced["KXBTCY-27JAN0100-B47500"]
+    r = _rule(ladder=[{"move_pct": 0.0, "size": 100}, {"move_pct": 1.5, "size": 200}])
+    q = build_quote(p, r, 0, best_bid=0.40, best_ask=0.401, spot=surf.spot)
+    assert q.bids[0][0] <= 0.401 - r.tick + 1e-9 and q.asks[0][0] >= 0.40 + r.tick - 1e-9
+    assert q.bids[0][0] > q.bids[1][0] and q.asks[0][0] < q.asks[1][0] and q.asks[0][0] > q.bids[0][0]
+
+
+def test_diff_orders_matches_every_ladder_level(priced, surf):
+    p = priced["KXBTCY-27JAN0100-B47500"]
+    r = _rule(requote_ticks=3, ladder=[{"move_pct": 0.0, "size": 100}, {"move_pct": 1.5, "size": 200}, {"move_pct": 3.0, "size": 400}])
+    q = build_quote(p, r, 0, None, None, spot=surf.spot)
+    # nothing resting: six placements, sizes per level
+    cancels, places = diff_orders(q, [], r)
+    assert not cancels and len(places) == 6
+    assert sorted(n for _, _, n in places) == [100, 100, 200, 200, 400, 400]
+    # all six resting exactly at target: nothing to do
+    resting = [RestingOrder(f"b{i}", q.ticker, "yes", "buy", px, n) for i, (px, n) in enumerate(q.bids)]
+    resting += [RestingOrder(f"a{i}", q.ticker, "no", "buy", round(1 - px, 3), n) for i, (px, n) in enumerate(q.asks)]
+    cancels, places = diff_orders(q, resting, r)
+    assert not cancels and not places
+    # one deep bid partially filled below half size -> only that level is replaced
+    resting[2] = RestingOrder("b2", q.ticker, "yes", "buy", q.bids[2][0], 150)
+    cancels, places = diff_orders(q, resting, r)
+    assert [o.order_id for o, _ in cancels] == ["b2"] and places == [("yes", q.bids[2][0], 400)]
+
+
+def test_fill_detection_compares_remaining_sizes(tmp_path):
+    cfg = default_config("BTC")
+    cfg.kill_file = str(tmp_path / "KILL"); cfg.log_path = str(tmp_path / "log.jsonl")
+    c = KalshiClient(dry_run=True)
+    o = c.place("KXBTCY-27JAN0100-B47500", "yes", 0.30, 100)
+    mm = MarketMaker(cfg, c)
+    mm._remaining = {o.order_id: 100.0}
+    assert mm.fills_since_cycle() == []
+    o.remaining = 60.0
+    assert mm.fills_since_cycle() == [o.order_id]
