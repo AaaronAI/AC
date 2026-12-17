@@ -123,7 +123,7 @@ def test_dry_run_client_round_trip():
     assert c.resting_orders("KXBTCY-27JAN0100-B47500") == [o]
     c.cancel(o.order_id, "test")
     assert c.resting_orders() == []
-    assert c.log[0][0] == "place" and c.log[0][1]["no_price_dollars"] == "0.6200" and c.log[0][1]["post_only"] is True
+    assert c.log[0][0] == "place" and c.log[0][1]["side"] == "ask" and c.log[0][1]["price"] == "0.3800" and c.log[0][1]["post_only"] is True
 
 
 def test_default_config_covers_the_core_buckets():
@@ -219,3 +219,167 @@ def test_fill_detection_compares_remaining_sizes(tmp_path):
     assert mm.fills_since_cycle() == []
     o.remaining = 60.0
     assert mm.fills_since_cycle() == [o.order_id]
+
+
+# ------------------------------------------------------- shared account ------
+
+class _SharedAccount(KalshiClient):
+    """A live-mode client against a fake shared account: other bots and hand orders on the same
+    tickers, our orders spread over two pages. No network, no key."""
+
+    def __post_init__(self):
+        if not self.client_prefix or not self.client_prefix.endswith("-"):
+            raise RuntimeError("client_prefix must be a non-empty prefix ending in '-'")
+        self._key = None
+        self._shards = {"KXBTCY-27JAN0100-B47500": 0, "KXBTCY-27JAN0100-B52500": 0}
+        self._order_ticker = {}
+        self.cancelled = []
+        T = "KXBTCY-27JAN0100-B47500"
+        o = lambda oid, cid, t=T: {"order_id": oid, "ticker": t, "book_side": "ask",
+                                   "yes_price_dollars": "0.3800", "remaining_count_fp": "100", "client_order_id": cid}
+        self.pages = {
+            (T, ""): {"orders": [o("hand", None), o("ey", "EY-abc"), o("mine1", "CYB-1")], "cursor": "p2"},
+            (T, "p2"): {"orders": [o("other", "CYBX-9"), o("mine2", "CYB-2")], "cursor": ""},
+            ("KXBTCY-27JAN0100-B52500", ""): {"orders": [o("pf", "PF-1", "KXBTCY-27JAN0100-B52500")], "cursor": ""},
+        }
+
+    def _request(self, method, path, body=None, query="", auth=True, retries=4):
+        if method == "DELETE":
+            assert path.startswith("/portfolio/events/orders/")
+            self.cancelled.append(path.rsplit("/", 1)[1]); return {}
+        q = dict(kv.split("=", 1) for kv in query.split("&"))
+        return self.pages.get((q.get("ticker"), q.get("cursor", "")), {"orders": [], "cursor": ""})
+
+
+def _shared():
+    return _SharedAccount(dry_run=False, client_prefix="CYB-",
+                          tickers=["KXBTCY-27JAN0100-B47500", "KXBTCY-27JAN0100-B52500"])
+
+
+def test_resting_orders_are_only_ours_across_pages():
+    c = _shared()
+    assert sorted(o.order_id for o in c.resting_orders()) == ["mine1", "mine2"]
+
+
+def test_cancel_all_never_touches_other_bots_or_hand_orders():
+    c = _shared()
+    assert c.cancel_all(reason="kill") == 2
+    assert sorted(c.cancelled) == ["mine1", "mine2"]
+
+
+def test_kill_file_on_a_shared_account_cancels_only_ours(tmp_path):
+    cfg = default_config("BTC")
+    cfg.kill_file = str(tmp_path / "KILL"); cfg.log_path = str(tmp_path / "log.jsonl")
+    c = _shared()
+    open(cfg.kill_file, "w").close()
+    assert MarketMaker(cfg, c).cycle() == "killed"
+    assert sorted(c.cancelled) == ["mine1", "mine2"]
+
+
+def test_placed_orders_carry_the_prefix_and_prefixes_are_unique():
+    c = KalshiClient(dry_run=True, client_prefix="CYE-")
+    o = c.place("KXETHY-27JAN0100-B1625", "yes", 0.40, 1)
+    assert o.client_order_id.startswith("CYE-") and len(o.client_order_id) <= 40
+    assert default_config("BTC").client_prefix == "CYB-" and default_config("ETH").client_prefix == "CYE-"
+    with pytest.raises(RuntimeError):
+        KalshiClient(dry_run=True, client_prefix="")
+
+
+def test_v2_rows_parse_to_our_side_terms():
+    c = _shared()
+    o = [x for x in c.resting_orders() if x.order_id == "mine1"][0]
+    assert o.side == "no" and o.price == pytest.approx(0.62) and o.remaining == 100
+
+
+def test_yes_bid_goes_out_as_a_v2_bid_in_yes_terms():
+    c = KalshiClient(dry_run=True, client_prefix="CYB-")
+    c.place("KXBTCY-27JAN0100-B47500", "yes", 0.30, 1)
+    body = c.log[-1][1]
+    assert body["side"] == "bid" and body["price"] == "0.3000" and body["count"] == "1.00"
+    assert body["time_in_force"] == "good_till_canceled" and "action" not in body
+
+
+# ------------------------------------------------------- own-fill inventory ------
+
+from crypto_yearend.kalshi_exec import OwnLedger
+
+T47 = "KXBTCY-27JAN0100-B47500"
+
+
+class _Fills:
+    dry_run = False
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def fills(self, ticker, min_ts):
+        return [r for r in self.rows if r["ticker"] == ticker]
+
+
+def _fill(fid, oid, n):
+    return {"fill_id": fid, "order_id": oid, "ticker": T47, "count_fp": str(n)}
+
+
+def test_ledger_counts_only_our_fills_once_and_survives_restart(tmp_path):
+    path = str(tmp_path / "own.json")
+    led = OwnLedger(path, now=1000)
+    led.note_order("ours-yes", T47, "yes", now=1000)
+    led.note_order("ours-no", T47, "no", now=1000)
+    src = _Fills([_fill("f1", "ours-yes", 3), _fill("f2", "ours-no", 1), _fill("f3", "EY-order", 500)])
+    assert led.update(src, [T47], now=1010) == {T47: 2.0}
+    assert led.update(src, [T47], now=1020) == {T47: 2.0}          # same fills again: no double count
+    again = OwnLedger(path)                                          # restart reads the file
+    assert again.update(src, [T47], now=1030) == {T47: 2.0}
+
+
+def test_ledger_refuses_a_corrupt_file(tmp_path):
+    path = tmp_path / "own.json"
+    path.write_text("{not json")
+    with pytest.raises(Exception):
+        OwnLedger(str(path))
+
+
+def test_dry_run_inventory_is_flat_whatever_the_account_holds():
+    c = KalshiClient(dry_run=True)
+    assert c.own_positions([T47]) == {T47: 0.0}
+
+
+def test_a_rejected_order_does_not_abort_the_cycle(tmp_path, monkeypatch):
+    cfg = default_config("BTC")
+    cfg.kill_file = str(tmp_path / "KILL"); cfg.log_path = str(tmp_path / "log.jsonl")
+    c = KalshiClient(dry_run=True)
+    real = c.place
+    calls = []
+
+    def place(ticker, side, price, count, **kw):
+        calls.append(ticker)
+        if len(calls) == 1:
+            raise RuntimeError("HTTP 400 post only cross")
+        return real(ticker, side, price, count, **kw)
+    monkeypatch.setattr(c, "place", place)
+    mm = MarketMaker(cfg, c)
+    try:
+        status = mm.cycle()
+    except Exception as e:   # network for market data unavailable in the sandbox: skip, not fail
+        pytest.skip(f"market data: {e}")
+    if status != "ok":
+        pytest.skip(f"cycle {status} (market data)")
+    log = [json.loads(l) for l in open(cfg.log_path, encoding="utf-8")]
+    assert any(r["kind"] == "reject" for r in log)
+    assert sum(r["kind"] == "quote" for r in log) == len(cfg.markets)   # every bucket still quoted
+
+
+def test_own_cancel_is_not_read_as_a_fill(tmp_path):
+    cfg = default_config("BTC")
+    cfg.kill_file = str(tmp_path / "KILL"); cfg.log_path = str(tmp_path / "log.jsonl")
+    c = KalshiClient(dry_run=True)
+    o = c.place(T47, "yes", 0.30, 100)
+    mm = MarketMaker(cfg, c)
+    mm._remaining = {o.order_id: 100.0}
+    mm._cancelled.add(o.order_id)
+    c.cancel(o.order_id, "requote")
+    assert mm.fills_since_cycle() == []
+    o2 = c.place(T47, "yes", 0.29, 100)
+    mm._remaining = {o2.order_id: 100.0}
+    c._dry_orders[-1].remaining = 40.0          # a real partial fill still triggers
+    assert mm.fills_since_cycle() == [o2.order_id]

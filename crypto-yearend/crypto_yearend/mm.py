@@ -48,7 +48,7 @@ import os
 import time
 from dataclasses import dataclass, field, asdict
 
-from .kalshi_exec import KalshiClient, RestingOrder
+from .kalshi_exec import KalshiClient, OwnLedger, RestingOrder
 from .markets import parse_kalshi
 from .pricer import price_all, Priced
 from .replication import load_calls
@@ -93,6 +93,8 @@ class Config:
     hard_stale_s: float = 180.0
     kill_file: str = "KILL"
     log_path: str = "mm_log.jsonl"
+    ledger_path: str = ""          # own orders + own-fill inventory (default own_<prefix>.json)
+    client_prefix: str = ""        # client_order_id prefix; only orders carrying it are ever touched (default: CYB- / CYE- by asset)
     markets: list = field(default_factory=list)   # list[MarketRule]
 
     @classmethod
@@ -249,6 +251,7 @@ class MarketMaker:
         self.fair_prev: dict[str, float] = {}
         self.spot_ref: float | None = None
         self._remaining: dict[str, float] = {}
+        self._cancelled: set = set()
         self._log = open(cfg.log_path, "a")
 
     def log(self, kind: str, **kw):
@@ -303,7 +306,7 @@ class MarketMaker:
         insts = [i for i in insts if i.ticker in self.rules]
         priced = price_all(self.surf, insts, self.calls)
         try:
-            positions = self.client.positions([i.ticker for i in insts])
+            positions = self.client.own_positions([i.ticker for i in insts])
             resting_all = self.client.resting_orders()
         except Exception as e:
             n = self.client.cancel_all(reason=f"reconcile failed: {e}")
@@ -317,19 +320,30 @@ class MarketMaker:
             self.fair_prev[p.inst.ticker] = q.fair
             resting = [o for o in resting_all if o.ticker == p.inst.ticker]
             cancels, places = diff_orders(q, resting, rule)
+            # One rejected order (post-only cross, a bad price) skips that order only, never the cycle.
             for o, why in cancels:
-                self.client.cancel(o.order_id, why)
-                self.log("cancel", ticker=o.ticker, order=o.order_id, reason=why)
+                try:
+                    self._cancelled.add(o.order_id)
+                    self.client.cancel(o.order_id, why)
+                    self.log("cancel", ticker=o.ticker, order=o.order_id, reason=why)
+                except Exception as e:
+                    self.log("reject", op="cancel", ticker=o.ticker, order=o.order_id, error=repr(e))
             for side, price, count in places:
-                o = self.client.place(p.inst.ticker, side, price, count)
-                self.log("place", ticker=p.inst.ticker, side=side, price=price, count=count, order=o.order_id)
+                try:
+                    o = self.client.place(p.inst.ticker, side, price, count)
+                    self.log("place", ticker=p.inst.ticker, side=side, price=price, count=count, order=o.order_id)
+                except Exception as e:
+                    self.log("reject", op="place", ticker=p.inst.ticker, side=side, price=price, count=count, error=repr(e))
             self.log("quote", ticker=q.ticker, fair=round(q.fair, 4), bid=q.bid, ask=q.ask, bid_size=q.bid_size,
                      ask_size=q.ask_size, half=round(q.half, 4), skew=round(q.skew, 4), inv=inv,
                      mkt_bid=p.inst.bid, mkt_ask=p.inst.ask, bids=q.bids, asks=q.asks, reasons=q.reasons)
-        self._remaining = {o.order_id: o.remaining for o in self.client.resting_orders()}
+        # Kalshi's order list lags a cancel briefly: an order we just cancelled can still read as resting,
+        # then vanish on the next read and look like a fill. Never count our own cancels as fills.
+        self._remaining = {o.order_id: o.remaining for o in self.client.resting_orders() if o.order_id not in self._cancelled}
         # anything resting on a ticker we no longer quote
         for o in resting_all:
             if o.ticker not in self.rules:
+                self._cancelled.add(o.order_id)
                 self.client.cancel(o.order_id, "ticker not in config")
                 self.log("cancel", ticker=o.ticker, order=o.order_id, reason="ticker not in config")
         return "ok"
@@ -347,7 +361,10 @@ class MarketMaker:
             now = {o.order_id: o.remaining for o in self.client.resting_orders()}
         except Exception:
             return []
-        filled = [oid for oid, rem in self._remaining.items() if now.get(oid, 0.0) < rem - 1e-9]
+        filled = [oid for oid, rem in self._remaining.items()
+                  if oid not in self._cancelled and now.get(oid, 0.0) < rem - 1e-9]
+        if len(self._cancelled) > 5000:
+            self._cancelled = set(list(self._cancelled)[-1000:])
         return filled
 
     def wait_for_trigger(self, budget_s: float) -> str:
@@ -386,12 +403,16 @@ class MarketMaker:
                 self.wait_for_trigger(max(0.0, self.cfg.cycle_s - (time.time() - t0)))
 
 
+# Unique per process: the account is shared, and each maker only touches orders with its own prefix.
+PREFIX_BY_ASSET = {"BTC": "CYB-", "ETH": "CYE-"}
+
+
 def default_config(asset: str = "BTC") -> Config:
     core = {"BTC": ["KXBTCY-27JAN0100-B37500", "KXBTCY-27JAN0100-B42500", "KXBTCY-27JAN0100-B47500",
                     "KXBTCY-27JAN0100-B52500", "KXBTCY-27JAN0100-B57500"],
             "ETH": ["KXETHY-27JAN0100-B1125", "KXETHY-27JAN0100-B1375", "KXETHY-27JAN0100-B1625"]}[asset]
     return Config(asset=asset, series="KXBTCY" if asset == "BTC" else "KXETHY",
-                  markets=[MarketRule(ticker=t) for t in core])
+                  client_prefix=PREFIX_BY_ASSET[asset], markets=[MarketRule(ticker=t) for t in core])
 
 
 def main(argv=None):
@@ -409,9 +430,14 @@ def main(argv=None):
         print("wrote", a.write_default_config)
         return
     cfg = Config.load(a.config) if a.config else default_config(a.asset)
-    client = KalshiClient(dry_run=not a.live)
+    prefix = cfg.client_prefix or PREFIX_BY_ASSET.get(cfg.asset)
+    if not prefix:
+        raise SystemExit(f"no client_prefix for asset {cfg.asset}: set one in the config")
+    client = KalshiClient(dry_run=not a.live, client_prefix=prefix, tickers=[m.ticker for m in cfg.markets])
+    if a.live:
+        client.ledger = OwnLedger(cfg.ledger_path or f"own_{prefix.rstrip('-').lower()}.json")
     mm = MarketMaker(cfg, client)
-    mm.log("start", live=a.live, markets=[m.ticker for m in cfg.markets], cycle_s=cfg.cycle_s)
+    mm.log("start", live=a.live, markets=[m.ticker for m in cfg.markets], cycle_s=cfg.cycle_s, client_prefix=prefix)
     mm.run(a.cycles)
 
 

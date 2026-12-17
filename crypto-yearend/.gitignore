@@ -2,3 +2,10 @@ __pycache__/
 *.pyc
 .pytest_cache/
 *.egg-info/
+.venv/
+*.out
+mm_log*.jsonl
+mm_smoke_log.jsonl
+own_*.json
+own_*.json.tmp
+KILL
